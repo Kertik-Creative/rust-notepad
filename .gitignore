@@ -2,3 +2,7 @@
 *.rs.bk
 .DS_Store
 Thumbs.db
+
+# macOS SwiftPM & bundle artifacts
+macos/.build/
+macos/build/
