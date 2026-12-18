@@ -2,6 +2,10 @@
 
 A native Windows text editor written in Rust using Win32, Direct2D, and DirectWrite, featuring a piece-table buffer and memory-mapped huge-file support.
 
+## Download
+
+Prebuilt Windows binaries (`rust-notepad.exe` and the `rust-notepad-setup.exe` per-user installer) are available on the [GitHub Releases](https://github.com/Kertik-Creative/rust-notepad/releases) page.
+
 ## Features
 
 - **Native Win32 + Direct2D / DirectWrite UI**: Hardware-accelerated text rendering, custom dark title/tab bar, and HiDPI awareness.
@@ -9,6 +13,19 @@ A native Windows text editor written in Rust using Win32, Direct2D, and DirectWr
 - **Piece-Table Editing**: Fast insert/delete with undo/redo, Find & Replace (plain text and `regex`), and configurable tab/wrap/zoom state.
 - **Encodings & Line Endings**: Detects and round-trips UTF-8, UTF-8 with BOM, UTF-16 LE, and UTF-16 BE, plus LF / CRLF line endings.
 - **External Change Detection & Session Restore**: Watches open files for external modifications with an in-editor reload prompt and persists open session state.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+N` | New tab |
+| `Ctrl+O` | Open file |
+| `Ctrl+S` | Save |
+| `Ctrl+Shift+S` | Save As |
+| `Ctrl+W` | Close active tab |
+| `Ctrl+F` / `Ctrl+H` | Find / Replace |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+Wheel` / `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Zoom in / out / reset |
 
 ## Huge-File `mmap` Architecture
 
