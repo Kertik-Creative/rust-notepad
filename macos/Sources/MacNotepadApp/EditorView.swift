@@ -76,6 +76,7 @@ final class EditorView: NSView, NSTextInputClient {
     private var caretTimer: Timer?
     private var markedTextStorage: NSMutableAttributedString = NSMutableAttributedString()
     private var markedRangeStorage: NSRange = NSRange(location: NSNotFound, length: 0)
+    private var markedSelectionRange: NSRange = NSRange(location: 0, length: 0)
     private var isDraggingSelection = false
 
     init(tab: EditorTabModel) {
@@ -96,6 +97,15 @@ final class EditorView: NSView, NSTextInputClient {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let oldWidth = frame.size.width
+        super.setFrameSize(newSize)
+        if newSize.width != oldWidth {
+            lineCache.removeAllObjects()
+            needsDisplay = true
+        }
+    }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .iBeam)
@@ -154,7 +164,7 @@ final class EditorView: NSView, NSTextInputClient {
         let text = tab.buffer.lineText(lineIndex: lineIndex)
         let maxW = wordWrap ? max(64.0, bounds.width - Self.gutterWidth - Self.textLeftPadding - 14.0) : 100_000.0
         let zoomKey = Int((zoom * 100.0).rounded())
-        let key = "\(lineIndex)|\(zoomKey)|\(wordWrap ? 1 : 0)|\(theme.isDark ? 1 : 0)|\(text.hashValue)" as NSString
+        let key = "\(lineIndex)|\(zoomKey)|\(wordWrap ? 1 : 0)|\(Int(maxW.rounded()))|\(theme.isDark ? 1 : 0)|\(text.hashValue)" as NSString
         if let cached = lineCache.object(forKey: key) {
             return cached
         }
@@ -164,14 +174,26 @@ final class EditorView: NSView, NSTextInputClient {
             .foregroundColor: theme.textPrimary
         ]
         let attrStr = NSAttributedString(string: text, attributes: attrs)
-        let singleLine = CTLineCreateWithAttributedString(attrStr)
+        let (singleLine, wrappedLines, offsets) = buildWrappedCTLines(attrStr: attrStr, maxW: maxW)
 
+        let entry = CachedCTLine(
+            ctLine: singleLine,
+            lineTextUTF8Len: text.utf8.count,
+            wrappedLines: wrappedLines,
+            wrappedLineOffsets: offsets
+        )
+        lineCache.setObject(entry, forKey: key)
+        return entry
+    }
+
+    private func buildWrappedCTLines(attrStr: NSAttributedString, maxW: CGFloat) -> (CTLine, [CTLine], [Int]) {
+        let singleLine = CTLineCreateWithAttributedString(attrStr)
         var wrappedLines: [CTLine] = [singleLine]
         var offsets: [Int] = [0]
 
-        if wordWrap && !text.isEmpty {
+        let utf16Len = attrStr.length
+        if wordWrap && utf16Len > 0 {
             let typesetter = CTTypesetterCreateWithAttributedString(attrStr)
-            let utf16Len = (text as NSString).length
             var start = 0
             var lines: [CTLine] = []
             var offs: [Int] = []
@@ -188,15 +210,7 @@ final class EditorView: NSView, NSTextInputClient {
                 offsets = offs
             }
         }
-
-        let entry = CachedCTLine(
-            ctLine: singleLine,
-            lineTextUTF8Len: text.utf8.count,
-            wrappedLines: wrappedLines,
-            wrappedLineOffsets: offsets
-        )
-        lineCache.setObject(entry, forKey: key)
-        return entry
+        return (singleLine, wrappedLines, offsets)
     }
 
     // MARK: - Drawing
@@ -247,9 +261,42 @@ final class EditorView: NSView, NSTextInputClient {
             let lineStartByte = lineRange.lowerBound
             let lineText = tab.buffer.lineText(lineIndex: li)
             let lineTextBytes = lineText.utf8.count
-            let cached = getCachedLine(lineIndex: li, theme: theme)
-            let subLines = wordWrap ? cached.wrappedLines : [cached.ctLine]
-            let subOffsets = wordWrap ? cached.wrappedLineOffsets : [0]
+            let showInlineMarked = (li == curLine && hasMarkedText())
+
+            let subLines: [CTLine]
+            let subOffsets: [Int]
+            let displayUtf16Length: Int
+            let markedInsertU16: Int
+
+            if showInlineMarked {
+                let baseAttr = NSMutableAttributedString(
+                    string: lineText,
+                    attributes: [.font: font, .foregroundColor: theme.textPrimary]
+                )
+                let insertIdx = min(max(0, utf8ByteToUtf16Offset(min(curColBytes, lineTextBytes), in: lineText)), baseAttr.length)
+                let markedAttr = NSAttributedString(
+                    string: markedTextStorage.string,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: theme.textPrimary,
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        .underlineColor: theme.textPrimary
+                    ]
+                )
+                baseAttr.insert(markedAttr, at: insertIdx)
+                let maxW = wordWrap ? max(64.0, bounds.width - Self.gutterWidth - Self.textLeftPadding - 14.0) : 100_000.0
+                let (singleLine, wrappedLines, offsets) = buildWrappedCTLines(attrStr: baseAttr, maxW: maxW)
+                subLines = wordWrap ? wrappedLines : [singleLine]
+                subOffsets = wordWrap ? offsets : [0]
+                displayUtf16Length = baseAttr.length
+                markedInsertU16 = insertIdx
+            } else {
+                let cached = getCachedLine(lineIndex: li, theme: theme)
+                subLines = wordWrap ? cached.wrappedLines : [cached.ctLine]
+                subOffsets = wordWrap ? cached.wrappedLineOffsets : [0]
+                displayUtf16Length = (lineText as NSString).length
+                markedInsertU16 = 0
+            }
 
             // Draw line number on first visual row of logical line
             let lineNumY = topInset + CGFloat(visualRow) * lh
@@ -266,10 +313,10 @@ final class EditorView: NSView, NSTextInputClient {
                 if y > bounds.height { break }
 
                 let utf16SubStart = subOffsets[subIdx]
-                let utf16SubEnd = (subIdx + 1 < subOffsets.count) ? subOffsets[subIdx + 1] : (lineText as NSString).length
+                let utf16SubEnd = (subIdx + 1 < subOffsets.count) ? subOffsets[subIdx + 1] : displayUtf16Length
 
                 // Draw selection highlight
-                if let sel = selRange {
+                if let sel = selRange, !showInlineMarked {
                     let lineContentEndByte = lineStartByte + lineTextBytes
                     if sel.lowerBound <= lineContentEndByte && sel.upperBound >= lineStartByte {
                         let selStartInLineByte = max(0, sel.lowerBound - lineStartByte)
@@ -301,7 +348,13 @@ final class EditorView: NSView, NSTextInputClient {
 
                 // Draw caret if on this line & subline
                 if li == curLine && caretVisible && window?.firstResponder === self {
-                    let curU16 = utf8ByteToUtf16Offset(min(curColBytes, lineTextBytes), in: lineText)
+                    let curU16: Int
+                    if showInlineMarked {
+                        let markedOffset = min(markedSelectionRange.location + markedSelectionRange.length, markedTextStorage.length)
+                        curU16 = markedInsertU16 + markedOffset
+                    } else {
+                        curU16 = utf8ByteToUtf16Offset(min(curColBytes, lineTextBytes), in: lineText)
+                    }
                     let isLastSub = (subIdx == subLines.count - 1)
                     if curU16 >= utf16SubStart && (curU16 < utf16SubEnd || (isLastSub && curU16 == utf16SubEnd)) {
                         let cx = textX + CTLineGetOffsetForStringIndex(ctLine, curU16, nil)
@@ -562,10 +615,10 @@ final class EditorView: NSView, NSTextInputClient {
         }
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        markedSelectionRange = NSRange(location: 0, length: 0)
 
         if let sel = tab.selectionRange {
-            let delPos = tab.buffer.delete(range: sel, cursorForUndo: tab.cursor)
-            let next = tab.buffer.insert(offset: delPos, text: str, cursorForUndo: delPos)
+            let next = tab.buffer.replace(range: sel, with: str, cursorForUndo: tab.cursor)
             tab.cursor = next
             tab.anchor = next
         } else {
@@ -581,18 +634,43 @@ final class EditorView: NSView, NSTextInputClient {
             markedTextStorage = NSMutableAttributedString(string: s)
         } else if let attr = string as? NSAttributedString {
             markedTextStorage = NSMutableAttributedString(attributedString: attr)
+        } else {
+            markedTextStorage = NSMutableAttributedString()
         }
-        markedRangeStorage = NSRange(location: 0, length: markedTextStorage.length)
+
+        if markedTextStorage.length == 0 {
+            markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+            markedSelectionRange = NSRange(location: 0, length: 0)
+        } else {
+            let docUtf16Loc = byteOffsetToDocumentUtf16(tab.cursor)
+            markedRangeStorage = NSRange(location: docUtf16Loc, length: markedTextStorage.length)
+            let selLoc = min(max(0, selectedRange.location), markedTextStorage.length)
+            let selLen = min(max(0, selectedRange.length), markedTextStorage.length - selLoc)
+            markedSelectionRange = NSRange(location: selLoc, length: selLen)
+        }
         needsDisplay = true
     }
 
     func unmarkText() {
         markedTextStorage = NSMutableAttributedString()
         markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        markedSelectionRange = NSRange(location: 0, length: 0)
+        needsDisplay = true
     }
 
     func selectedRange() -> NSRange {
-        NSRange(location: 0, length: 0)
+        if hasMarkedText() {
+            return NSRange(
+                location: markedRangeStorage.location + markedSelectionRange.location,
+                length: markedSelectionRange.length
+            )
+        }
+        if let sel = tab.selectionRange {
+            let start = byteOffsetToDocumentUtf16(sel.lowerBound)
+            let end = byteOffsetToDocumentUtf16(sel.upperBound)
+            return NSRange(location: start, length: max(0, end - start))
+        }
+        return NSRange(location: byteOffsetToDocumentUtf16(tab.cursor), length: 0)
     }
 
     func markedRange() -> NSRange {
@@ -612,9 +690,14 @@ final class EditorView: NSView, NSTextInputClient {
     }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        let theme = NotepadTheme.current(for: effectiveAppearance)
         let (line, colBytes) = tab.buffer.offsetToLineCol(tab.cursor)
+        let lineText = tab.buffer.lineText(lineIndex: line)
+        let cached = getCachedLine(lineIndex: line, theme: theme)
+        let curU16 = utf8ByteToUtf16Offset(min(colBytes, lineText.utf8.count), in: lineText)
+        let textX = Self.gutterWidth + Self.textLeftPadding - (wordWrap ? 0 : tab.scrollX)
         let relRow = max(0, line - tab.scrollLine)
-        let x = Self.gutterWidth + Self.textLeftPadding + CGFloat(colBytes) * 7.5 * CGFloat(zoom)
+        let x = textX + CTLineGetOffsetForStringIndex(cached.ctLine, curU16, nil)
         let y = 4.0 + CGFloat(relRow) * lineHeight
         let local = NSRect(x: x, y: y, width: 2.0, height: lineHeight)
         let inWindow = convert(local, to: nil)
@@ -626,6 +709,15 @@ final class EditorView: NSView, NSTextInputClient {
     }
 
     // MARK: - Helpers
+
+    private func byteOffsetToDocumentUtf16(_ byteOffset: Int) -> Int {
+        let clamped = tab.buffer.snapToCharBoundary(byteOffset)
+        if clamped <= 0 { return 0 }
+        if clamped <= 1_048_576 {
+            return tab.buffer.textInRange(0..<clamped).utf16.count
+        }
+        return clamped
+    }
 
     private func utf8ByteToUtf16Offset(_ byteOffset: Int, in str: String) -> Int {
         let clamped = min(max(0, byteOffset), str.utf8.count)

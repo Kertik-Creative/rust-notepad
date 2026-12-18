@@ -70,6 +70,18 @@ final class NotepadAppDelegate: NSObject, NSApplicationDelegate, @unchecked Send
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if smokeExitMs != nil {
+            return .terminateNow
+        }
+        for wc in windows {
+            if !wc.confirmAllDirtyTabsForClose() {
+                return .terminateCancel
+            }
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         DiagnosticLog.shared.record("App terminating")
         ipcServer?.stop()
@@ -168,7 +180,8 @@ final class NotepadAppDelegate: NSObject, NSApplicationDelegate, @unchecked Send
         editMenu.addItem(withTitle: "Undo", action: #selector(NotepadWindowController.undoEdit(_:)), keyEquivalent: "z")
         let redo = editMenu.addItem(withTitle: "Redo", action: #selector(NotepadWindowController.redoEdit(_:)), keyEquivalent: "Z")
         redo.keyEquivalentModifierMask = [.command, .shift]
-        editMenu.addItem(withTitle: "Redo (Ctrl+Y)", action: #selector(NotepadWindowController.redoEdit(_:)), keyEquivalent: "y")
+        let redoCtrlY = editMenu.addItem(withTitle: "Redo (Ctrl+Y)", action: #selector(NotepadWindowController.redoEdit(_:)), keyEquivalent: "y")
+        redoCtrlY.keyEquivalentModifierMask = [.control]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NotepadWindowController.cutSelection(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NotepadWindowController.copySelection(_:)), keyEquivalent: "c")
@@ -176,7 +189,8 @@ final class NotepadAppDelegate: NSObject, NSApplicationDelegate, @unchecked Send
         editMenu.addItem(withTitle: "Select All", action: #selector(NotepadWindowController.selectAllText(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find / Replace...", action: #selector(NotepadWindowController.openFindBar(_:)), keyEquivalent: "f")
-        editMenu.addItem(withTitle: "Replace...", action: #selector(NotepadWindowController.openFindBar(_:)), keyEquivalent: "h")
+        let replaceItem = editMenu.addItem(withTitle: "Replace...", action: #selector(NotepadWindowController.openFindBar(_:)), keyEquivalent: "f")
+        replaceItem.keyEquivalentModifierMask = [.command, .option]
         editItem.submenu = editMenu
 
         // View menu
