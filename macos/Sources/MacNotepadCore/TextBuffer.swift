@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum PieceSource: Sendable {
@@ -58,6 +59,7 @@ public enum TextBacking: @unchecked Sendable {
 /// Piece-table text buffer supporting zero-copy memory-mapped huge files and background line indexing.
 public final class TextBuffer: @unchecked Sendable {
     private static let initialLineScanLimit = 4096
+    public static let mappedThresholdBytes = 4 * 1024 * 1024
 
     public var backing: TextBacking
     public var addBuf: [UInt8]
@@ -97,6 +99,86 @@ public final class TextBuffer: @unchecked Sendable {
     }
 
     public static func openMapped(url: URL) throws -> TextBuffer {
+        let fd = Darwin.open(url.path, O_RDONLY)
+        if fd < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(errno))
+            ])
+        }
+
+        var st = stat()
+        if fstat(fd, &st) != 0 {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: strerror(err))
+            ])
+        }
+
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL), userInfo: [
+                NSLocalizedDescriptionKey: "Cannot open non-regular file: \(url.lastPathComponent)"
+            ])
+        }
+
+        let size = Int(st.st_size)
+        if size <= 0 {
+            Darwin.close(fd)
+            return TextBuffer()
+        }
+
+        if size <= Self.mappedThresholdBytes {
+            var bytes = [UInt8](repeating: 0, count: size)
+            var totalRead = 0
+            while totalRead < size {
+                let n = bytes.withUnsafeMutableBytes { raw in
+                    Darwin.read(fd, raw.baseAddress!.advanced(by: totalRead), size - totalRead)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    Darwin.close(fd)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                        NSLocalizedDescriptionKey: String(cString: strerror(err))
+                    ])
+                }
+                if n == 0 { break }
+                totalRead += n
+            }
+            Darwin.close(fd)
+
+            if totalRead == 0 {
+                return TextBuffer()
+            }
+            if totalRead < bytes.count {
+                bytes.removeSubrange(totalRead..<bytes.count)
+            }
+
+            let (encoding, bomLen) = bytes.withUnsafeBufferPointer { EncodingUtil.detectEncoding($0) }
+            if encoding == .utf16Le || encoding == .utf16Be {
+                let decoded = bytes.withUnsafeBufferPointer {
+                    EncodingUtil.decodeBytes($0, encoding: encoding, bomLen: bomLen)
+                }
+                let tb = TextBuffer(string: decoded)
+                tb.encoding = encoding
+                tb.dirty = false
+                return tb
+            }
+
+            let contentBytes = bomLen > 0 ? Array(bytes[min(bomLen, bytes.count)...]) : bytes
+            let tb = TextBuffer()
+            tb.backing = contentBytes.isEmpty ? .empty : .owned(contentBytes)
+            tb.encoding = encoding
+            if !contentBytes.isEmpty {
+                tb.pieces = [Piece(source: .original, start: 0, length: contentBytes.count)]
+            }
+            tb.totalBytes = contentBytes.count
+            tb.performInitialLineScan()
+            return tb
+        }
+
+        Darwin.close(fd)
         guard let mapped = try MappedFile.open(url: url) else {
             return TextBuffer()
         }
@@ -119,9 +201,13 @@ public final class TextBuffer: @unchecked Sendable {
             tb.pieces = [Piece(source: .original, start: 0, length: contentLen)]
         }
         tb.totalBytes = contentLen
+        tb.performInitialLineScan()
+        return tb
+    }
 
-        tb.backing.withOriginalBytes { orig in
-            tb.lineEnding = EncodingUtil.detectLineEnding(in: orig)
+    private func performInitialLineScan() {
+        backing.withOriginalBytes { orig in
+            lineEnding = EncodingUtil.detectLineEnding(in: orig)
             var starts: [Int] = [0]
             var i = 0
             while i < orig.count {
@@ -134,10 +220,9 @@ public final class TextBuffer: @unchecked Sendable {
                 }
                 i += 1
             }
-            tb.lineStarts = starts
-            tb.fullyIndexed = (i >= orig.count)
+            lineStarts = starts
+            fullyIndexed = (i >= orig.count)
         }
-        return tb
     }
 
     /// Scans full original mapped bytes on a background thread when `!fullyIndexed`.
@@ -409,6 +494,66 @@ public final class TextBuffer: @unchecked Sendable {
         return start
     }
 
+    @discardableResult
+    public func replace(range: Range<Int>, with text: String, cursorForUndo: Int? = nil) -> Int {
+        let start = snapToCharBoundary(range.lowerBound)
+        let end = snapToCharBoundary(range.upperBound)
+        if start >= end {
+            return insert(offset: start, text: text, cursorForUndo: cursorForUndo)
+        }
+        let insBytes = Array(text.utf8)
+        if insBytes.isEmpty {
+            return delete(range: start..<end, cursorForUndo: cursorForUndo)
+        }
+
+        pushUndo(cursor: cursorForUndo ?? end)
+
+        let addStart = addBuf.count
+        addBuf.append(contentsOf: insBytes)
+        let newPiece = Piece(source: .add, start: addStart, length: insBytes.count)
+
+        var nextPieces = [Piece]()
+        nextPieces.reserveCapacity(pieces.count + 2)
+        var pos = 0
+        var inserted = false
+
+        for piece in pieces {
+            let pieceEnd = pos + piece.length
+            if pieceEnd <= start {
+                nextPieces.append(piece)
+            } else if pos >= end {
+                if !inserted {
+                    nextPieces.append(newPiece)
+                    inserted = true
+                }
+                nextPieces.append(piece)
+            } else {
+                if pos < start {
+                    nextPieces.append(Piece(source: piece.source, start: piece.start, length: start - pos))
+                }
+                if !inserted {
+                    nextPieces.append(newPiece)
+                    inserted = true
+                }
+                if pieceEnd > end {
+                    let trim = end - pos
+                    nextPieces.append(Piece(source: piece.source, start: piece.start + trim, length: pieceEnd - end))
+                }
+            }
+            pos = pieceEnd
+        }
+
+        if !inserted {
+            nextPieces.append(newPiece)
+        }
+
+        pieces = coalescePieces(nextPieces)
+        totalBytes = totalBytes - (end - start) + insBytes.count
+        dirty = true
+        rebuildLineIndexFull()
+        return start + insBytes.count
+    }
+
     private func coalescePieces(_ input: [Piece]) -> [Piece] {
         var out = [Piece]()
         out.reserveCapacity(input.count)
@@ -422,24 +567,26 @@ public final class TextBuffer: @unchecked Sendable {
         return out
     }
 
-    public func undo() -> Int? {
+    public func undo(currentCursor: Int) -> Int? {
         guard let entry = undoStack.popLast() else { return nil }
-        redoStack.append(UndoEntry(pieces: pieces, totalBytes: totalBytes, cursor: entry.cursor))
+        let savedCursor = snapToCharBoundary(currentCursor)
+        redoStack.append(UndoEntry(pieces: pieces, totalBytes: totalBytes, cursor: savedCursor))
         pieces = entry.pieces
         totalBytes = entry.totalBytes
         dirty = true
         rebuildLineIndexFull()
-        return min(entry.cursor, totalBytes)
+        return snapToCharBoundary(entry.cursor)
     }
 
-    public func redo() -> Int? {
+    public func redo(currentCursor: Int) -> Int? {
         guard let entry = redoStack.popLast() else { return nil }
-        undoStack.append(UndoEntry(pieces: pieces, totalBytes: totalBytes, cursor: entry.cursor))
+        let savedCursor = snapToCharBoundary(currentCursor)
+        undoStack.append(UndoEntry(pieces: pieces, totalBytes: totalBytes, cursor: savedCursor))
         pieces = entry.pieces
         totalBytes = entry.totalBytes
         dirty = true
         rebuildLineIndexFull()
-        return min(entry.cursor, totalBytes)
+        return snapToCharBoundary(entry.cursor)
     }
 
     public func rebuildLineIndexFull() {
@@ -541,13 +688,13 @@ public final class TextBuffer: @unchecked Sendable {
         } else {
             var c = 0
             var searchStart = text.startIndex
-            while let r = text.range(of: query, options: [], range: searchStart..<text.endIndex) {
+            while let r = text.range(of: query, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
                 c += 1
                 searchStart = r.upperBound
             }
             if c == 0 { return 0 }
             count = c
-            replacedText = text.replacingOccurrences(of: query, with: replacement)
+            replacedText = text.replacingOccurrences(of: query, with: replacement, options: [.caseInsensitive])
         }
 
         pushUndo(cursor: 0)

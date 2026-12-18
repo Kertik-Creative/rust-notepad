@@ -41,9 +41,18 @@ final class TabStripView: NSView {
         trackingAreaRef = ta
     }
 
+    private func effectiveTabWidth() -> CGFloat {
+        guard !tabs.isEmpty else { return Self.tabWidth }
+        let rightReserve: CGFloat = 42.0 // '+' button (28) + padding (14)
+        let gaps = CGFloat(max(0, tabs.count - 1)) * Self.tabGap
+        let available = max(0, bounds.width - Self.leftTrafficLightPad - rightReserve - gaps)
+        return min(Self.tabWidth, max(56.0, floor(available / CGFloat(tabs.count))))
+    }
+
     private func tabRect(at index: Int) -> CGRect {
-        let x0 = Self.leftTrafficLightPad + CGFloat(index) * (Self.tabWidth + Self.tabGap)
-        return CGRect(x: x0, y: 6.0, width: Self.tabWidth, height: Self.height - 6.0)
+        let w = effectiveTabWidth()
+        let x0 = Self.leftTrafficLightPad + CGFloat(index) * (w + Self.tabGap)
+        return CGRect(x: x0, y: 6.0, width: w, height: Self.height - 6.0)
     }
 
     private func closeRect(for tabRect: CGRect) -> CGRect {
@@ -51,8 +60,9 @@ final class TabStripView: NSView {
     }
 
     private func plusRect() -> CGRect? {
-        let x = Self.leftTrafficLightPad + CGFloat(tabs.count) * (Self.tabWidth + Self.tabGap) + 2.0
-        if x + 28.0 > bounds.width - 12.0 { return nil }
+        let w = effectiveTabWidth()
+        let x = Self.leftTrafficLightPad + CGFloat(tabs.count) * (w + Self.tabGap) + 2.0
+        if x + 28.0 > bounds.width - 8.0 { return nil }
         return CGRect(x: x, y: 6.0, width: 28.0, height: Self.height - 8.0)
     }
 
@@ -179,7 +189,8 @@ final class TabStripView: NSView {
             delegate?.tabStrip(self, didTearOffTabAt: dragIdx, screenPoint: screenPt)
             return
         }
-        let targetIdx = max(0, min(tabs.count - 1, Int(floor((pt.x - Self.leftTrafficLightPad) / (Self.tabWidth + Self.tabGap)))))
+        let step = effectiveTabWidth() + Self.tabGap
+        let targetIdx = max(0, min(tabs.count - 1, Int(floor((pt.x - Self.leftTrafficLightPad) / max(1.0, step)))))
         if targetIdx != dragIdx {
             draggingIndex = targetIdx
             delegate?.tabStrip(self, didMoveTabFrom: dragIdx, to: targetIdx)

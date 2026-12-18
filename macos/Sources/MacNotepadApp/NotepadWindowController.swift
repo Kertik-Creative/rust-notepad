@@ -159,6 +159,10 @@ final class NotepadWindowController: NSWindowController,
                     let url = URL(fileURLWithPath: p)
                     if FileManager.default.fileExists(atPath: url.path) {
                         if let tab = buildTabFromFile(url: url) {
+                            let cursor = tab.buffer.snapToCharBoundary(st.cursorOffset)
+                            tab.cursor = cursor
+                            tab.anchor = cursor
+                            tab.scrollLine = max(0, st.scrollLine)
                             restored.append(tab)
                         }
                     }
@@ -183,6 +187,33 @@ final class NotepadWindowController: NSWindowController,
         window?.makeFirstResponder(editorView)
     }
 
+    private func attachWatcher(to tab: EditorTabModel, url: URL) {
+        tab.watcher?.stop()
+        tab.watcher = FileWatcher(url: url) { [weak self, weak tab] in
+            guard let self = self, let tab = tab else { return }
+            tab.externalChangePending = true
+            self.statusNote = "Modified externally"
+            DiagnosticLog.shared.record("External file change detected; reload banner shown (openTabs: \(self.tabs.count))")
+            self.syncUI()
+        }
+    }
+
+    private func startBackgroundIndex(for tab: EditorTabModel) {
+        guard !tab.buffer.fullyIndexed else { return }
+        nextGeneration += 1
+        let gen = nextGeneration
+        tab.generation = gen
+        let clone = tab.buffer.cloneForBackgroundScan()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak tab] in
+            let starts = clone.scanMappedLineStarts()
+            DispatchQueue.main.async {
+                guard let self = self, let tab = tab, tab.generation == gen else { return }
+                tab.buffer.applyBackgroundLineStarts(starts)
+                self.syncUI()
+            }
+        }
+    }
+
     private func buildTabFromFile(url: URL) -> EditorTabModel? {
         let tb: TextBuffer
         do {
@@ -193,29 +224,8 @@ final class NotepadWindowController: NSWindowController,
             return nil
         }
         let tab = EditorTabModel(url: url, title: url.lastPathComponent, buffer: tb)
-        nextGeneration += 1
-        let gen = nextGeneration
-        tab.generation = gen
-
-        tab.watcher = FileWatcher(url: url) { [weak self, weak tab] in
-            guard let self = self, let tab = tab else { return }
-            tab.externalChangePending = true
-            self.statusNote = "Modified externally"
-            DiagnosticLog.shared.record("External file change detected; reload banner shown (openTabs: \(self.tabs.count))")
-            self.syncUI()
-        }
-
-        if !tb.fullyIndexed {
-            let clone = tb.cloneForBackgroundScan()
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak tab] in
-                let starts = clone.scanMappedLineStarts()
-                DispatchQueue.main.async {
-                    guard let self = self, let tab = tab, tab.generation == gen else { return }
-                    tab.buffer.applyBackgroundLineStarts(starts)
-                    self.syncUI()
-                }
-            }
-        }
+        attachWatcher(to: tab, url: url)
+        startBackgroundIndex(for: tab)
         return tab
     }
 
@@ -242,6 +252,19 @@ final class NotepadWindowController: NSWindowController,
         } else {
             statusNote = "Failed to open \(stdURL.lastPathComponent)"
         }
+        syncUI()
+        window?.makeFirstResponder(editorView)
+    }
+
+    func adoptTornOffTab(_ tab: EditorTabModel) {
+        tab.watcher?.stop()
+        tab.watcher = nil
+        tabs = [tab]
+        activeTabIndex = 0
+        if let url = tab.url {
+            attachWatcher(to: tab, url: url)
+        }
+        startBackgroundIndex(for: tab)
         syncUI()
         window?.makeFirstResponder(editorView)
     }
@@ -307,60 +330,108 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func saveDocument(_ sender: Any?) {
-        let tab = activeTab
-        if let url = tab.url {
-            do {
-                tab.watcher?.suppressBriefly()
-                try tab.buffer.save(to: url)
-                tab.externalChangePending = false
-                statusNote = "Saved \(url.lastPathComponent)"
-                DiagnosticLog.shared.record(
-                    "Saved tab (encoding: \(tab.buffer.encoding.label), lineEnding: \(tab.buffer.lineEnding.label), lines: \(tab.buffer.lineCount))"
-                )
-                syncUI()
-            } catch {
-                let nsErr = error as NSError
-                DiagnosticLog.shared.record("Save failed (\(nsErr.domain) code \(nsErr.code))")
-                statusNote = "Save failed: \(error.localizedDescription)"
-                syncUI()
-            }
-        } else {
-            saveDocumentAs(sender)
-        }
+        _ = saveTabSync(activeTab)
     }
 
     @objc func saveDocumentAs(_ sender: Any?) {
-        let tab = activeTab
+        _ = saveTabAsSync(activeTab)
+    }
+
+    @discardableResult
+    private func saveTabSync(_ tab: EditorTabModel) -> Bool {
+        guard let url = tab.url else {
+            return saveTabAsSync(tab)
+        }
+        do {
+            tab.watcher?.suppressBriefly()
+            try tab.buffer.save(to: url)
+            tab.externalChangePending = false
+            attachWatcher(to: tab, url: url)
+            tab.watcher?.suppressBriefly(seconds: 0.3)
+            statusNote = "Saved \(url.lastPathComponent)"
+            DiagnosticLog.shared.record(
+                "Saved tab (encoding: \(tab.buffer.encoding.label), lineEnding: \(tab.buffer.lineEnding.label), lines: \(tab.buffer.lineCount))"
+            )
+            syncUI()
+            return true
+        } catch {
+            let nsErr = error as NSError
+            DiagnosticLog.shared.record("Save failed (\(nsErr.domain) code \(nsErr.code))")
+            statusNote = "Save failed: \(error.localizedDescription)"
+            syncUI()
+            return false
+        }
+    }
+
+    @discardableResult
+    private func saveTabAsSync(_ tab: EditorTabModel) -> Bool {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = tab.url?.lastPathComponent ?? "\(tab.title).txt"
         panel.allowedContentTypes = [.plainText, .data]
         panel.allowsOtherFileTypes = true
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                tab.watcher?.stop()
-                try tab.buffer.save(to: url)
-                tab.url = url
-                tab.title = url.lastPathComponent
-                tab.externalChangePending = false
-                tab.watcher = FileWatcher(url: url) { [weak self, weak tab] in
-                    guard let self = self, let tab = tab else { return }
-                    tab.externalChangePending = true
-                    self.statusNote = "Modified externally"
-                    DiagnosticLog.shared.record("External file change detected; reload banner shown (openTabs: \(self.tabs.count))")
-                    self.syncUI()
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return false
+        }
+        do {
+            tab.watcher?.stop()
+            try tab.buffer.save(to: url)
+            tab.url = url
+            tab.title = url.lastPathComponent
+            tab.externalChangePending = false
+            attachWatcher(to: tab, url: url)
+            tab.watcher?.suppressBriefly(seconds: 0.3)
+            statusNote = "Saved \(url.lastPathComponent)"
+            DiagnosticLog.shared.record(
+                "Saved tab via Save As (encoding: \(tab.buffer.encoding.label), lineEnding: \(tab.buffer.lineEnding.label), lines: \(tab.buffer.lineCount))"
+            )
+            syncUI()
+            return true
+        } catch {
+            let nsErr = error as NSError
+            DiagnosticLog.shared.record("Save As failed (\(nsErr.domain) code \(nsErr.code))")
+            statusNote = "Save failed: \(error.localizedDescription)"
+            syncUI()
+            return false
+        }
+    }
+
+    private func confirmDiscardOrSave(for tab: EditorTabModel) -> Bool {
+        if smokeMode || !tab.buffer.dirty {
+            return true
+        }
+        window?.makeKeyAndOrderFront(nil)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Do you want to save changes made to the document “\(tab.title)”?"
+        alert.informativeText = "Your changes will be lost if you don’t save them."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Don't Save")
+        let cancelBtn = alert.addButton(withTitle: "Cancel")
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return saveTabSync(tab)
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func confirmAllDirtyTabsForClose() -> Bool {
+        if smokeMode { return true }
+        for i in 0..<tabs.count {
+            let tab = tabs[i]
+            if tab.buffer.dirty {
+                activeTabIndex = i
+                syncUI()
+                if !confirmDiscardOrSave(for: tab) {
+                    return false
                 }
-                statusNote = "Saved \(url.lastPathComponent)"
-                DiagnosticLog.shared.record(
-                    "Saved tab via Save As (encoding: \(tab.buffer.encoding.label), lineEnding: \(tab.buffer.lineEnding.label), lines: \(tab.buffer.lineCount))"
-                )
-                syncUI()
-            } catch {
-                let nsErr = error as NSError
-                DiagnosticLog.shared.record("Save As failed (\(nsErr.domain) code \(nsErr.code))")
-                statusNote = "Save failed: \(error.localizedDescription)"
-                syncUI()
             }
         }
+        return true
     }
 
     @objc func closeCurrentTab(_ sender: Any?) {
@@ -369,6 +440,13 @@ final class NotepadWindowController: NSWindowController,
 
     private func closeTab(at index: Int) {
         guard index >= 0 && index < tabs.count else { return }
+        if !smokeMode && tabs[index].buffer.dirty {
+            activeTabIndex = index
+            syncUI()
+            if !confirmDiscardOrSave(for: tabs[index]) {
+                return
+            }
+        }
         if tabs.count > 1 {
             tabs[index].watcher?.stop()
             tabs.remove(at: index)
@@ -384,9 +462,20 @@ final class NotepadWindowController: NSWindowController,
         syncUI()
     }
 
+    private var activeFieldEditor: NSTextView? {
+        guard let first = window?.firstResponder as? NSTextView, first !== editorView else {
+            return nil
+        }
+        return first
+    }
+
     @objc func undoEdit(_ sender: Any?) {
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.undoManager?.undo()
+            return
+        }
         let tab = activeTab
-        if let cur = tab.buffer.undo() {
+        if let cur = tab.buffer.undo(currentCursor: tab.cursor) {
             tab.cursor = cur
             tab.anchor = cur
             editorView.invalidateLineCache()
@@ -396,8 +485,12 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func redoEdit(_ sender: Any?) {
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.undoManager?.redo()
+            return
+        }
         let tab = activeTab
-        if let cur = tab.buffer.redo() {
+        if let cur = tab.buffer.redo(currentCursor: tab.cursor) {
             tab.cursor = cur
             tab.anchor = cur
             editorView.invalidateLineCache()
@@ -407,6 +500,10 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func copySelection(_ sender: Any?) {
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.copy(sender)
+            return
+        }
         let tab = activeTab
         guard let sel = tab.selectionRange else { return }
         let text = tab.buffer.textInRange(sel)
@@ -415,6 +512,10 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func cutSelection(_ sender: Any?) {
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.cut(sender)
+            return
+        }
         let tab = activeTab
         guard let sel = tab.selectionRange else { return }
         let text = tab.buffer.textInRange(sel)
@@ -429,15 +530,14 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func pasteClipboard(_ sender: Any?) {
-        if let first = window?.firstResponder as? NSTextView, first !== editorView {
-            first.paste(sender)
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.paste(sender)
             return
         }
         guard let str = NSPasteboard.general.string(forType: .string), !str.isEmpty else { return }
         let tab = activeTab
         if let sel = tab.selectionRange {
-            let delPos = tab.buffer.delete(range: sel, cursorForUndo: tab.cursor)
-            let next = tab.buffer.insert(offset: delPos, text: str, cursorForUndo: delPos)
+            let next = tab.buffer.replace(range: sel, with: str, cursorForUndo: tab.cursor)
             tab.cursor = next
             tab.anchor = next
         } else {
@@ -451,8 +551,8 @@ final class NotepadWindowController: NSWindowController,
     }
 
     @objc func selectAllText(_ sender: Any?) {
-        if let first = window?.firstResponder as? NSTextView, first !== editorView {
-            first.selectAll(sender)
+        if let fieldEditor = activeFieldEditor {
+            fieldEditor.selectAll(sender)
             return
         }
         let tab = activeTab
@@ -537,13 +637,7 @@ final class NotepadWindowController: NSWindowController,
 
         let appDelegate = NSApp.delegate as? NotepadAppDelegate
         let newWC = NotepadWindowController(initialFiles: [], restoreSession: false, smokeMode: smokeMode)
-        if let url = tab.url {
-            newWC.openFileInTab(url: url)
-        } else {
-            newWC.tabs = [tab]
-            newWC.activeTabIndex = 0
-            newWC.syncUI()
-        }
+        newWC.adoptTornOffTab(tab)
         if let w = newWC.window {
             w.setFrameOrigin(NSPoint(x: screenPoint.x - 100, y: screenPoint.y - w.frame.height + 20))
             w.makeKeyAndOrderFront(nil)
@@ -586,9 +680,11 @@ final class NotepadWindowController: NSWindowController,
         do {
             let tb = try TextBuffer.openMapped(url: url)
             tab.buffer = tb
-            tab.cursor = min(tab.cursor, tb.totalBytes)
+            tab.cursor = tb.snapToCharBoundary(tab.cursor)
             tab.anchor = tab.cursor
             tab.externalChangePending = false
+            attachWatcher(to: tab, url: url)
+            startBackgroundIndex(for: tab)
             editorView.invalidateLineCache()
             statusNote = "Reloaded \(tab.title)"
             DiagnosticLog.shared.record("Reloaded tab from disk (encoding: \(tb.encoding.label), lines: \(tb.lineCount))")
@@ -632,6 +728,10 @@ final class NotepadWindowController: NSWindowController,
     }
 
     // MARK: - Window Lifecycle
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        confirmAllDirtyTabsForClose()
+    }
 
     func windowWillClose(_ notification: Notification) {
         if !smokeMode {

@@ -32,14 +32,16 @@ func runAllTests() throws {
     assertTrue(tb.lineText(lineIndex: 0) == "alpha beta", "line 0")
     assertTrue(tb.lineText(lineIndex: 1) == "gamma delta", "line 1")
 
-    let pos = tb.insert(offset: 6, text: "SUPER ")
+    let pos = tb.insert(offset: 6, text: "SUPER ", cursorForUndo: 6)
     assertTrue(pos == 12, "insert cursor pos")
     assertTrue(tb.lineText(lineIndex: 0) == "alpha SUPER beta", "after insert")
     assertTrue(tb.dirty, "dirty after insert")
 
-    assertTrue(tb.undo() != nil, "undo")
+    let undoCur = tb.undo(currentCursor: pos)
+    assertTrue(undoCur == 6, "undo restores pre-insert cursor")
     assertTrue(tb.lineText(lineIndex: 0) == "alpha beta", "after undo")
-    assertTrue(tb.redo() != nil, "redo")
+    let redoCur = tb.redo(currentCursor: undoCur!)
+    assertTrue(redoCur == 12, "redo restores pre-undo cursor")
     assertTrue(tb.lineText(lineIndex: 0) == "alpha SUPER beta", "after redo")
 
     let found = tb.findNext(query: "GAMMA", fromOffset: 0, regex: false)
@@ -48,6 +50,31 @@ func runAllTests() throws {
     assertTrue(regexFound != nil, "findNext regex")
     let replaced = tb.replaceAll(query: "alpha", replacement: "OMEGA", regex: false)
     assertTrue(replaced == 1 && tb.lineText(lineIndex: 0) == "OMEGA SUPER beta", "replaceAll")
+
+    // 2b. Case-insensitive plain replaceAll
+    let tbCase = TextBuffer(string: "Alpha beta ALPHA alpha")
+    let caseCount = tbCase.replaceAll(query: "alpha", replacement: "X", regex: false)
+    assertTrue(caseCount == 3 && tbCase.fullText() == "X beta X X", "case-insensitive plain replaceAll")
+
+    // 2c. Atomic replace(range:with:) single undo entry & UTF-8 boundary cursor roundtrip
+    let tbReplace = TextBuffer(string: "a😀b c")
+    // "a" is 1 byte, "😀" is 4 bytes (offsets 1..<5), "b" at 5
+    let afterReplace = tbReplace.replace(range: 1..<5, with: "Z", cursorForUndo: 5)
+    assertTrue(tbReplace.fullText() == "aZb c" && afterReplace == 2, "atomic replace result")
+    // Pass an unaligned offset inside multi-byte char or normal cursor; undo should restore "a😀b c" in 1 step
+    let u1 = tbReplace.undo(currentCursor: afterReplace)
+    assertTrue(u1 == 5 && tbReplace.fullText() == "a😀b c", "single undo restores pre-replace text and cursor")
+    let uNone = tbReplace.undo(currentCursor: u1!)
+    assertTrue(uNone == nil, "no second undo entry after atomic replace")
+    let r1 = tbReplace.redo(currentCursor: 2) // mid-emoji byte offset 2 snaps to 1
+    assertTrue(r1 == 2 && tbReplace.fullText() == "aZb c", "redo restores post-replace state")
+    // Verify snapping when invalid UTF-8 offset is passed to undo
+    let tbSnap = TextBuffer(string: "a😀b")
+    let insPos = tbSnap.insert(offset: 5, text: "!", cursorForUndo: 2) // cursorForUndo 2 is mid-emoji -> snaps to 1
+    let snappedUndo = tbSnap.undo(currentCursor: insPos)
+    assertTrue(snappedUndo == 1, "undo snaps restored cursor to UTF-8 boundary")
+    let snappedRedo = tbSnap.redo(currentCursor: 1)
+    assertTrue(snappedRedo == 6, "redo restores pre-undo cursor")
 
     // 3. Mmap huge file lazy line indexing
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -59,12 +86,42 @@ func runAllTests() throws {
     try chunk.write(to: fileURL, atomically: true, encoding: .utf8)
 
     let mappedTb = try TextBuffer.openMapped(url: fileURL)
+    if case .owned = mappedTb.backing { } else {
+        assertTrue(false, "files <= 4 MB should load into .owned backing")
+    }
     assertTrue(!mappedTb.fullyIndexed, "initial partial index")
     assertTrue(mappedTb.lineCount == 4096, "initial 4096 lines")
     let fullStarts = mappedTb.scanMappedLineStarts()
     mappedTb.applyBackgroundLineStarts(fullStarts)
     assertTrue(mappedTb.fullyIndexed && mappedTb.lineCount == 6001, "full background index 6001 lines")
     assertTrue(mappedTb.lineText(lineIndex: 5999) == "0123456789abcdef", "line 5999 text")
+
+    // 3b. > 4 MB file uses MappedFile, and non-regular file throws error
+    let bigURL = tmpDir.appendingPathComponent("over4mb.txt")
+    let bigLine = String(repeating: "A", count: 1023) + "\n"
+    let bigContent = String(repeating: bigLine, count: 4200) // ~4.3 MB > 4 MB
+    try bigContent.write(to: bigURL, atomically: true, encoding: .utf8)
+    let bigTb = try TextBuffer.openMapped(url: bigURL)
+    if case .mapped = bigTb.backing { } else {
+        assertTrue(false, "files > 4 MB should use .mapped backing")
+    }
+    assertTrue(bigTb.lineCount == 4096 && !bigTb.fullyIndexed, "big mapped file partial index")
+
+    var dirMapThrew = false
+    do {
+        _ = try MappedFile.open(url: tmpDir)
+    } catch {
+        dirMapThrew = true
+    }
+    assertTrue(dirMapThrew, "MappedFile.open rejects non-regular directory")
+
+    var dirBufThrew = false
+    do {
+        _ = try TextBuffer.openMapped(url: tmpDir)
+    } catch {
+        dirBufThrew = true
+    }
+    assertTrue(dirBufThrew, "TextBuffer.openMapped rejects non-regular directory")
 
     // 4. Session roundtrip
     let sessionURL = tmpDir.appendingPathComponent("session.json")
@@ -176,7 +233,63 @@ func runAllTests() throws {
         assertTrue(bodyItem?.contains("truncated") == true, "truncation notice appended")
     }
 
-    print("MacNotepadSelfTest: ALL 8 TEST SUITES PASSED")
+    // 9. BugReportBuilder path redaction
+    let homeDir = NSHomeDirectory()
+    let sampleWithPaths = "Crash at \(homeDir)/Desktop/secret.txt and /Users/alice/Documents/file.txt"
+    let redacted = BugReportBuilder.redactPaths(sampleWithPaths)
+    assertTrue(!redacted.contains(homeDir), "redactPaths removes NSHomeDirectory()")
+    assertTrue(!redacted.contains("/Users/alice"), "redactPaths removes /Users/<user>")
+    assertTrue(redacted.contains("~/Desktop/secret.txt"), "home replaced with ~")
+    assertTrue(redacted.contains("/Users/<redacted>/Documents/file.txt"), "other user replaced with /Users/<redacted>")
+
+    let crashDir = tmpDir.appendingPathComponent("CrashLogs", isDirectory: true)
+    BugReportBuilder.recordUncaughtCrashReport("Exception in \(homeDir)/dev/app.swift (/Users/bob/proj)", in: crashDir)
+    let loadedCrash = BugReportBuilder.loadLastCrashReport(from: crashDir)
+    assertTrue(loadedCrash != nil && !loadedCrash!.contains(homeDir) && !loadedCrash!.contains("/Users/bob"), "lastCrashReport redacted")
+
+    let redactedState = BugReportStateSummary(openTabCount: 1, wordWrap: false, zoom: 1.0, lastCrashReport: "At /Users/charlie/test")
+    let redactedReport = BugReportBuilder.formatMarkdownReport(
+        title: "Issue at \(homeDir)/file.txt",
+        category: .bug,
+        description: "Opened /Users/dave/notes.md",
+        includeDiagnostics: true,
+        includeLogs: true,
+        stateSummary: redactedState,
+        logs: ["[2026-12-18 10:00:00.000Z] Read \(homeDir)/a.txt and /Users/eve/b.txt"]
+    )
+    assertTrue(!redactedReport.contains(homeDir), "markdown report redacts NSHomeDirectory")
+    assertTrue(!redactedReport.contains("/Users/charlie") && !redactedReport.contains("/Users/dave") && !redactedReport.contains("/Users/eve"), "markdown report redacts /Users/<user>")
+
+    if let redactedURL = BugReportBuilder.githubIssueURL(title: "Path \(homeDir)/x", body: "Log /Users/frank/y") {
+        let comps = URLComponents(url: redactedURL, resolvingAgainstBaseURL: false)
+        let qTitle = comps?.queryItems?.first(where: { $0.name == "title" })?.value ?? ""
+        let qBody = comps?.queryItems?.first(where: { $0.name == "body" })?.value ?? ""
+        assertTrue(!qTitle.contains(homeDir) && qTitle.contains("~/x"), "githubIssueURL redacts title")
+        assertTrue(!qBody.contains("/Users/frank") && qBody.contains("/Users/<redacted>/y"), "githubIssueURL redacts body")
+    } else {
+        assertTrue(false, "githubIssueURL should succeed for redaction test")
+    }
+
+    // 10. IPC server & client roundtrip
+    let shortSock = URL(fileURLWithPath: "/tmp/mnp-test-\(ProcessInfo.processInfo.processIdentifier).sock")
+    defer { try? FileManager.default.removeItem(at: shortSock) }
+    let ipcSem = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var receivedPath: String?
+    let server = NotepadIpcServer(socketURL: shortSock) { msg in
+        if case .openFile(let p) = msg {
+            receivedPath = p
+        }
+        ipcSem.signal()
+    }
+    server.start()
+    Thread.sleep(forTimeInterval: 0.05)
+    let sent = NotepadIpc.trySend(.openFile("/tmp/sample.txt"), socketURL: shortSock)
+    assertTrue(sent, "IPC client send succeeds")
+    let waited = ipcSem.wait(timeout: .now() + 2.0)
+    assertTrue(waited == .success && receivedPath == "/tmp/sample.txt", "IPC server receives message")
+    server.stop()
+
+    print("MacNotepadSelfTest: ALL 10 TEST SUITES PASSED")
 }
 
 try runAllTests()

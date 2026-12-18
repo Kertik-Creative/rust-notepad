@@ -133,12 +133,27 @@ public enum BugReportBuilder {
         directory.appendingPathComponent("last-crash.txt")
     }
 
+    /// Redacts the current user's home directory and `/Users/<username>` paths from diagnostic text.
+    public static func redactPaths(_ text: String) -> String {
+        var result = text
+        let home = NSHomeDirectory()
+        if !home.isEmpty && home != "/" {
+            result = result.replacingOccurrences(of: home, with: "~")
+        }
+        if let regex = try? NSRegularExpression(pattern: #"/Users/[^/\s]+"#, options: []) {
+            let range = NSRange(location: 0, length: (result as NSString).length)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "/Users/<redacted>")
+        }
+        return result
+    }
+
     /// Records an uncaught exception summary to `last-crash.txt`.
     public static func recordUncaughtCrashReport(_ report: String, in directory: URL = logsDirectory()) {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let url = lastCrashURL(in: directory)
-            try Data(report.utf8).write(to: url, options: .atomic)
+            let redacted = redactPaths(report)
+            try Data(redacted.utf8).write(to: url, options: .atomic)
         } catch {
             // Best-effort during uncaught exception handling.
         }
@@ -151,7 +166,7 @@ public enum BugReportBuilder {
             return nil
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return trimmed.isEmpty ? nil : redactPaths(trimmed)
     }
 
     /// Formats the diagnostics and recent-logs preview sections shared by the UI and Markdown report.
@@ -178,14 +193,15 @@ public enum BugReportBuilder {
                 diagLines.append("")
                 diagLines.append("### Last Uncaught Exception")
                 diagLines.append("```")
-                diagLines.append(crash)
+                diagLines.append(redactPaths(crash))
                 diagLines.append("```")
             }
             sections.append(diagLines.joined(separator: "\n"))
         }
 
         if includeLogs {
-            let logBody = logs.isEmpty ? "(no recent logs)" : logs.joined(separator: "\n")
+            let redactedLogs = logs.map { redactPaths($0) }
+            let logBody = redactedLogs.isEmpty ? "(no recent logs)" : redactedLogs.joined(separator: "\n")
             let logSection = [
                 "### Recent Logs",
                 "```",
@@ -229,7 +245,7 @@ public enum BugReportBuilder {
             parts.append(diagnostics)
         }
 
-        return parts.joined(separator: "\n\n") + "\n"
+        return redactPaths(parts.joined(separator: "\n\n") + "\n")
     }
 
     /// Saves a Markdown report to `bug-report-<timestamp>.md` in the specified directory (default `~/Library/Logs/MacNotepad`).
@@ -267,22 +283,24 @@ public enum BugReportBuilder {
             return nil
         }
 
+        let safeTitle = redactPaths(title)
+        let safeBody = redactPaths(body)
         let safeLimit = max(0, maxBodyLength)
         let truncationNote = "\n\n...(truncated — full report copied to clipboard)"
         let finalBody: String
-        if body.count > safeLimit {
+        if safeBody.count > safeLimit {
             if safeLimit > truncationNote.count {
                 let prefixLen = safeLimit - truncationNote.count
-                finalBody = String(body.prefix(prefixLen)) + truncationNote
+                finalBody = String(safeBody.prefix(prefixLen)) + truncationNote
             } else {
-                finalBody = String(body.prefix(safeLimit))
+                finalBody = String(safeBody.prefix(safeLimit))
             }
         } else {
-            finalBody = body
+            finalBody = safeBody
         }
 
         components.queryItems = [
-            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "title", value: safeTitle),
             URLQueryItem(name: "body", value: finalBody)
         ]
         return components.url

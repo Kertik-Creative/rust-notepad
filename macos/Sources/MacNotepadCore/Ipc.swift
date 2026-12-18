@@ -22,6 +22,9 @@ public enum NotepadIpc {
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
 
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketURL.path.utf8)
@@ -57,8 +60,11 @@ public enum NotepadIpc {
 
 public final class NotepadIpcServer: @unchecked Sendable {
     private let socketURL: URL
+    private let lock = NSLock()
     private var listenFd: Int32 = -1
     private var running = false
+    private let acceptQueue = DispatchQueue(label: "com.macostools.MacNotepad.ipc.accept", qos: .utility)
+    private let clientQueue = DispatchQueue(label: "com.macostools.MacNotepad.ipc.client", qos: .utility, attributes: .concurrent)
     private let onMessage: @Sendable (NotepadIpcMessage) -> Void
 
     public init(socketURL: URL = NotepadIpc.defaultSocketPath(), onMessage: @escaping @Sendable (NotepadIpcMessage) -> Void) {
@@ -66,7 +72,20 @@ public final class NotepadIpcServer: @unchecked Sendable {
         self.onMessage = onMessage
     }
 
+    private func isRunning() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
     public func start() {
+        lock.lock()
+        if running {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
         let dir = socketURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         unlink(socketURL.path)
@@ -102,39 +121,58 @@ public final class NotepadIpcServer: @unchecked Sendable {
         }
         chmod(socketURL.path, 0o600)
 
+        lock.lock()
         listenFd = fd
         running = true
+        lock.unlock()
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            while let self = self, self.running {
+        acceptQueue.async { [weak self] in
+            while let self = self, self.isRunning() {
                 let client = Darwin.accept(fd, nil, nil)
                 if client < 0 {
-                    if !self.running { break }
-                    continue
+                    if !self.isRunning() { break }
+                    if errno == EINTR { continue }
+                    break
                 }
-                var buf = [UInt8](repeating: 0, count: 4096)
-                var payload = Data()
-                while payload.count < 512 * 1024 {
-                    let n = Darwin.read(client, &buf, buf.count)
-                    if n <= 0 { break }
-                    payload.append(contentsOf: buf[0..<n])
-                }
-                Darwin.close(client)
-                if let msg = try? JSONDecoder().decode(NotepadIpcMessage.self, from: payload) {
-                    self.onMessage(msg)
+                self.clientQueue.async { [weak self] in
+                    self?.handleClient(client)
                 }
             }
         }
     }
 
-    public func stop() {
-        running = false
-        if listenFd >= 0 {
-            Darwin.shutdown(listenFd, SHUT_RDWR)
-            Darwin.close(listenFd)
-            listenFd = -1
+    private func handleClient(_ client: Int32) {
+        defer { Darwin.close(client) }
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        var payload = Data()
+        while payload.count < 512 * 1024 {
+            let n = Darwin.read(client, &buf, buf.count)
+            if n <= 0 { break }
+            payload.append(contentsOf: buf[0..<n])
         }
-        unlink(socketURL.path)
+        if let msg = try? JSONDecoder().decode(NotepadIpcMessage.self, from: payload) {
+            self.onMessage(msg)
+        }
+    }
+
+    public func stop() {
+        lock.lock()
+        let fdToClose = listenFd
+        listenFd = -1
+        let wasRunning = running
+        running = false
+        lock.unlock()
+
+        if fdToClose >= 0 {
+            Darwin.shutdown(fdToClose, SHUT_RDWR)
+            Darwin.close(fdToClose)
+        }
+        if wasRunning || fdToClose >= 0 {
+            unlink(socketURL.path)
+        }
     }
 
     deinit {

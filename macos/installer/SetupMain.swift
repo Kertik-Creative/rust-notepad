@@ -183,7 +183,10 @@ struct MacNotepadSetupApp {
         }
 
         let fm = FileManager.default
-        let stagingDir = fm.temporaryDirectory.appendingPathComponent("MacNotepadSetup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        // Stage inside targetDir so replacement happens on the same volume atomically.
+        let stagingDir = targetDir.appendingPathComponent(".MacNotepadSetup-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
@@ -192,21 +195,21 @@ struct MacNotepadSetupApp {
 
         _ = try runProcess("/usr/bin/tar", arguments: ["-xzf", archiveURL.path, "-C", stagingDir.path])
 
-        let extractedApp = stagingDir.appendingPathComponent(appBundleName, isDirectory: true)
-        guard fm.fileExists(atPath: extractedApp.path) else {
+        let stagedApp = stagingDir.appendingPathComponent(appBundleName, isDirectory: true)
+        guard fm.fileExists(atPath: stagedApp.path) else {
             throw SetupError.invalidPayload
         }
 
-        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
+        _ = try runProcess("/usr/bin/codesign", arguments: ["--force", "--deep", "--sign", "-", stagedApp.path])
+        _ = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
+
         let destApp = targetDir.appendingPathComponent(appBundleName, isDirectory: true)
         if fm.fileExists(atPath: destApp.path) {
-            try fm.removeItem(at: destApp)
+            _ = try fm.replaceItemAt(destApp, withItemAt: stagedApp)
+        } else {
+            try fm.moveItem(at: stagedApp, to: destApp)
         }
-        try fm.moveItem(at: extractedApp, to: destApp)
-
-        _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", destApp.path])
-        _ = try runProcess("/usr/bin/codesign", arguments: ["--force", "--deep", "--sign", "-", destApp.path])
-        _ = try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", destApp.path])
 
         if launch {
             _ = try runProcess("/usr/bin/open", arguments: [destApp.path])

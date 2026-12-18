@@ -15,5 +15,5 @@
     <choice id="com.macostools.MacNotepad.pkg" visible="false">
         <pkg-ref id="com.macostools.MacNotepad.pkg"/>
     </choice>
-    <pkg-ref id="com.macostools.MacNotepad.pkg" version="1.0.0" onConclusion="none">MacNotepadComponent.pkg</pkg-ref>
+    <pkg-ref id="com.macostools.MacNotepad.pkg" version="0.1.0" onConclusion="none">MacNotepadComponent.pkg</pkg-ref>
 </installer-gui-script>

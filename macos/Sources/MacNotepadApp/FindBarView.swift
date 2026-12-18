@@ -71,12 +71,32 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
     override func layout() {
         super.layout()
-        queryField.frame = NSRect(x: 12, y: 8, width: 218, height: 24)
-        replaceField.frame = NSRect(x: 240, y: 8, width: 190, height: 24)
-        regexButton.frame = NSRect(x: 438, y: 7, width: 42, height: 26)
-        nextButton.frame = NSRect(x: 486, y: 7, width: 64, height: 26)
-        replaceAllButton.frame = NSRect(x: 556, y: 7, width: 96, height: 26)
-        closeButton.frame = NSRect(x: max(660, bounds.width - 34), y: 8, width: 24, height: 24)
+        let w = bounds.width
+        let leftPad: CGFloat = 10
+        let rightPad: CGFloat = 10
+        let gap: CGFloat = 6
+
+        let closeW: CGFloat = 24
+        let replaceAllW: CGFloat = 92
+        let nextW: CGFloat = 58
+        let regexW: CGFloat = 38
+
+        let closeX = max(leftPad, w - rightPad - closeW)
+        let replaceAllX = closeX - gap - replaceAllW
+        let nextX = replaceAllX - gap - nextW
+        let regexX = nextX - gap - regexW
+
+        let fieldsRight = regexX - gap
+        let availableForFields = max(40, fieldsRight - leftPad - gap)
+        let queryW = floor(availableForFields * 0.53)
+        let replaceW = max(20, availableForFields - queryW)
+
+        queryField.frame = NSRect(x: leftPad, y: 8, width: queryW, height: 24)
+        replaceField.frame = NSRect(x: leftPad + queryW + gap, y: 8, width: replaceW, height: 24)
+        regexButton.frame = NSRect(x: regexX, y: 7, width: regexW, height: 26)
+        nextButton.frame = NSRect(x: nextX, y: 7, width: nextW, height: 26)
+        replaceAllButton.frame = NSRect(x: replaceAllX, y: 7, width: replaceAllW, height: 26)
+        closeButton.frame = NSRect(x: closeX, y: 8, width: closeW, height: 24)
     }
 
     override func draw(_ dirtyRect: NSRect) {

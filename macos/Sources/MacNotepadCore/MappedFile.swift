@@ -35,6 +35,12 @@ public final class MappedFile: @unchecked Sendable {
             ])
         }
 
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL), userInfo: [
+                NSLocalizedDescriptionKey: "Cannot memory-map non-regular file: \(url.lastPathComponent)"
+            ])
+        }
+
         let size = Int(st.st_size)
         if size <= 0 {
             return nil
